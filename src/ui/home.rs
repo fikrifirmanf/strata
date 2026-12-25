@@ -754,7 +754,16 @@ impl Home {
             }
             super::form::underline_tabs(ui, &mut ed.tab, &tabs, 96.0);
             let footer_h = 57.0;
-            let body_h = ui.available_height() - footer_h;
+            let error_msg = ed.test_result.as_ref().filter(|(ok, _)| !ok).map(|(_, m)| m.clone());
+            let error_layout = error_msg.as_ref().map(|msg| {
+                let text_w = (size.x - 32.0 - 24.0 - 36.0).max(120.0);
+                let content_h = ui
+                    .fonts_mut(|f| f.layout(msg.clone(), egui::FontId::proportional(12.5), readable_on_tint(pal.danger), text_w).size().y)
+                    .clamp(18.0, 72.0);
+                (text_w, content_h, content_h + 16.0 + 18.0)
+            });
+            let banner_h = error_layout.map(|(_, _, h)| h).unwrap_or(0.0);
+            let body_h = (ui.available_height() - footer_h - banner_h).max(120.0);
             // Panels cross-fade and rise 4 px when the tab changes.
             let tab_t = super::motion::ease_out(super::motion::entered(ui.ctx(), egui::Id::unique(("conn-tab", ed.tab as u8)), super::motion::SETTLE));
             ui.allocate_ui(vec2(size.x, body_h), |ui| {
@@ -767,6 +776,39 @@ impl Home {
                     });
                 });
             });
+            if let (Some(msg), Some((text_w, content_h, _))) = (&error_msg, error_layout) {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 10 })
+                    .show(ui, |ui| {
+                        ui.set_width((size.x - 32.0).max(0.0));
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 22))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 70)))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.allocate_ui(vec2(text_w, content_h), |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("conn-error-scroll")
+                                            .max_height(72.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.set_width(text_w);
+                                                ui.add(egui::Label::new(RichText::new(msg).size(12.5).color(readable_on_tint(pal.danger))).wrap());
+                                            });
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                        if tool_button(ui, Icon::Copy, "Copy error", false).clicked() {
+                                            super::copy(ctx, msg.clone());
+                                        }
+                                    });
+                                });
+                            });
+                    });
+            }
             // Footer.
             let (fr, _) = ui.allocate_exact_size(vec2(size.x, footer_h), egui::Sense::hover());
             ui.painter().hline(fr.x_range(), fr.top() + 0.5, Stroke::new(1.0, line()));
@@ -788,14 +830,21 @@ impl Home {
             }
             child.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let avail = ui.available_width().max(0.0);
                 if ed.test.is_some() {
                     ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(dim("Testing the connection…"));
-                } else if let Some((ok, msg)) = &ed.test_result {
+                    ui.allocate_ui_with_layout(vec2((avail - 22.0).max(0.0), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(dim("Testing the connection…")).truncate());
+                    });
+                } else if let Some((true, msg)) = &ed.test_result {
                     let first = msg.lines().next().unwrap_or("").to_string();
-                    ui.label(RichText::new(first).color(if *ok { pal.text_dim } else { pal.danger })).on_hover_text(msg);
+                    ui.allocate_ui_with_layout(vec2(avail, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(first).color(pal.text_dim)).truncate()).on_hover_text(msg);
+                    });
                 } else if let Some(problem) = ed.cfg.form_problem() {
-                    ui.label(dim(problem));
+                    ui.allocate_ui_with_layout(vec2(avail, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(dim(problem)).truncate());
+                    });
                 }
             });
         });
@@ -1194,5 +1243,62 @@ mod tests {
         assert_eq!(names(&empty), Vec::<String>::new());
         assert_eq!(home.page, 0);
         assert!(empty.iter().any(|(s, _)| s == "0–0 of 0"));
+    }
+
+    #[test]
+    fn connection_error_banner_does_not_overlap_footer_buttons() {
+        let ctx = egui::Context::default();
+        let mut home = Home::default();
+        let mut cfg = ConnectionConfig::new(DriverKind::SqlServer);
+        cfg.host = "127.0.0.1".into();
+        cfg.user = "sa".into();
+        home.edit(cfg);
+        let err = "Can't log in to SQL Server: Token error: 'Login failed for user 'sa'.' on server 93d1d3442490 executing on line 1 (code: 18456, state: 1, class: 14)";
+        home.editor.as_mut().unwrap().test_result = Some((false, err.into()));
+        let conns = ConnectionFile::default();
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))),
+            time: Some(0.0),
+            ..Default::default()
+        }, |_ui| {
+            home.editor_dialog(&ctx, &conns, &mut actions);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))),
+            time: Some(1.0),
+            ..Default::default()
+        }, |_ui| {
+            home.editor_dialog(&ctx, &conns, &mut actions);
+        });
+        out.textures_delta.clear();
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                egui::Shape::Vec(shapes) => for s in shapes { collect(s, texts); },
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            collect(&shape.shape, &mut texts);
+        }
+        let btn_rect = |label: &str| texts.iter().find(|(s, _)| s == label).unwrap_or_else(|| panic!("missing button {label}")).1;
+        let test_r = btn_rect("Test");
+        let save_r = btn_rect("Save");
+        let connect_r = btn_rect("Connect");
+        let err_rects: Vec<_> = texts
+            .iter()
+            .filter(|(s, _)| s.contains("Login failed") || s.contains("18456"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert!(!err_rects.is_empty(), "error text not rendered: {texts:?}");
+        for er in err_rects {
+            assert!(er.right() <= connect_r.right() + 12.0, "error extends past dialog footer: err={er:?} connect={connect_r:?}");
+            assert!(!er.intersects(test_r), "error overlaps Test: err={er:?} test={test_r:?}");
+            assert!(!er.intersects(save_r), "error overlaps Save: err={er:?} save={save_r:?}");
+            assert!(!er.intersects(connect_r), "error overlaps Connect: err={er:?} connect={connect_r:?}");
+        }
     }
 }
