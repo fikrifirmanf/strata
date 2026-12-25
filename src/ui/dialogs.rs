@@ -193,7 +193,9 @@ pub(super) fn modal_window(ctx: &egui::Context, title: &str, width: f32, add: im
     let rise = 8.0 * (1.0 - super::motion::ease_out(super::motion::entered(ctx, id, super::motion::ENTER)));
     let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, rise));
     let resp = egui::Modal::new(id).area(area).frame(egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
-        ui.set_width(width.min((ctx.content_rect().width() - 64.0).max(280.0)));
+        let w = width.min((ctx.content_rect().width() - 64.0).max(280.0));
+        ui.set_width(w);
+        ui.set_max_width(w);
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).size(16.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -213,13 +215,36 @@ pub(super) fn modal_window(ctx: &egui::Context, title: &str, width: f32, add: im
 
 fn sql_box(ui: &mut egui::Ui, sql: &str, height: f32) {
     let pal = p();
-    egui::Frame::new().fill(pal.editor_bg).stroke(egui::Stroke::new(1.0, pal.border)).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            let mut t = sql;
-            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(super::editor::highlight(buf.as_str(), egui::FontId::monospace(12.5), None)));
-            ui.add(egui::TextEdit::multiline(&mut t).code_editor().desired_width(f32::INFINITY).frame(egui::Frame::NONE).layouter(&mut layouter));
+    let inner_w = (ui.available_width() - 22.0).max(100.0);
+    let preview: String = sql.chars().take(100_000).collect();
+    egui::Frame::new()
+        .fill(pal.editor_bg)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            egui::ScrollArea::both()
+                .max_width(inner_w)
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut t = preview.as_str();
+                    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
+                        let mut job = super::editor::highlight(buf.as_str(), egui::FontId::monospace(12.5), None);
+                        job.wrap.max_width = inner_w;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut t)
+                            .code_editor()
+                            .desired_width(inner_w)
+                            .frame(egui::Frame::NONE)
+                            .layouter(&mut layouter),
+                    );
+                });
         });
-    });
 }
 
 fn buttons(ui: &mut egui::Ui, ok: &str, danger: bool) -> (bool, bool) {
@@ -246,7 +271,7 @@ pub fn show(m: &mut Modal, ctx: &egui::Context, info: &ModalInfo) -> ModalOutcom
                 pill(ui, "production", pal.danger);
                 ui.add_space(4.0);
             }
-            ui.label(dim(format!("Alert mode is on for “{}”. Review before sending:", info.cfg.display_name())));
+            ui.add(egui::Label::new(dim(format!("Alert mode is on for “{}”. Review before sending:", info.cfg.display_name()))).wrap());
             ui.add_space(6.0);
             sql_box(ui, sql, 260.0);
             let (ok, cancel) = buttons(ui, "Send", *production);
@@ -257,7 +282,7 @@ pub fn show(m: &mut Modal, ctx: &egui::Context, info: &ModalInfo) -> ModalOutcom
             }
         }),
         Modal::Password { sql, gated, input, error } => modal_window(ctx, "Safe mode", 520.0, |ui| {
-            ui.label(dim(format!("Enter the database password for “{}” to confirm.", info.cfg.display_name())));
+            ui.add(egui::Label::new(dim(format!("Enter the database password for “{}” to confirm.", info.cfg.display_name()))).wrap());
             ui.add_space(6.0);
             sql_box(ui, sql, 180.0);
             ui.add_space(8.0);
@@ -375,14 +400,14 @@ pub fn show(m: &mut Modal, ctx: &egui::Context, info: &ModalInfo) -> ModalOutcom
         Modal::ImportSql { path, text, error } => modal_window(ctx, "Import SQL dump", 560.0, |ui| {
             ui.horizontal(|ui| {
                 if secondary_button(ui, "Choose file…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("SQL", &["sql", "psql", "txt"]).pick_file() {
-                        match std::fs::read_to_string(&p) {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("SQL", crate::export::SQL_FILE_EXTENSIONS).pick_file() {
+                        match crate::export::read_sql_file(&p) {
                             Ok(t) => {
                                 *text = t;
                                 *path = Some(p);
                                 *error = None;
                             }
-                            Err(e) => *error = Some(format!("The file couldn’t be opened as UTF-8 text ({e}). For pg_dump/mysqldump archives use Restore instead.")),
+                            Err(e) => *error = Some(format!("The file couldn’t be decoded as text ({e:#}). For pg_dump/mysqldump archives use Restore instead.")),
                         }
                     }
                 }
@@ -399,13 +424,22 @@ pub fn show(m: &mut Modal, ctx: &egui::Context, info: &ModalInfo) -> ModalOutcom
                 let preview: String = text.chars().take(100_000).collect();
                 sql_box(ui, &preview, 260.0);
             }
-            let (ok, cancel) = buttons(ui, "Import", false);
-            if ok && !text.is_empty() {
-                let stmts = if matches!(d, Dialect::Postgres | Dialect::MySql | Dialect::Sqlite) { vec![text.clone()] } else { statements(text) };
-                outcome = ModalOutcome::Actions(vec![WsAction::RunScript { stmts, label: "SQL import finished".into(), refresh: true }]);
-            } else if cancel {
-                outcome = ModalOutcome::Close;
-            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let has_text = !text.is_empty();
+                    if ui.add_enabled_ui(has_text, |ui| primary_button(ui, "Import")).inner.clicked() {
+                        let stmts = if matches!(d, Dialect::Postgres | Dialect::MySql | Dialect::Sqlite) { vec![text.clone()] } else { statements(text) };
+                        outcome = ModalOutcome::Actions(vec![WsAction::RunScript { stmts, label: "SQL import finished".into(), refresh: true }]);
+                    }
+                    if ui.add_enabled_ui(has_text, |ui| secondary_button(ui, "Open in editor")).inner.clicked() {
+                        outcome = ModalOutcome::Actions(vec![WsAction::OpenSqlInEditor { path: path.clone(), sql: text.clone() }]);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        outcome = ModalOutcome::Close;
+                    }
+                });
+            });
         }),
         Modal::Backup(st) => backup_ui(ctx, st, info, &mut outcome),
         Modal::NewDatabase { name, encoding } => modal_window(ctx, "New database", 420.0, |ui| {
@@ -767,8 +801,9 @@ fn open_anything(ctx: &egui::Context, query: &mut String, selected: &mut usize, 
                 items.push((sq.name.clone(), Item::Query(sq.clone())));
             }
         }
-        let actions: [(&'static str, Icon, WsAction); 3] = [
+        let actions: [(&'static str, Icon, WsAction); 4] = [
             ("New query", Icon::Code, WsAction::OpenQuery { sql: String::new(), title: None, run: false }),
+            ("Open SQL file…", Icon::Folder, WsAction::OpenSqlFile),
             ("Process list", Icon::Activity, WsAction::OpenAdmin(super::workspace::AdminKind::Processes)),
             ("Relationship graph", Icon::Graph, WsAction::OpenDiagram),
         ];
@@ -1485,5 +1520,49 @@ mod tests {
         assert_eq!(create_user_sql(Dialect::Postgres, "app", "p'w"), "CREATE ROLE \"app\" LOGIN PASSWORD 'p''w'");
         assert_eq!(create_user_sql(Dialect::MySql, "app", "x"), "CREATE USER 'app'@'%' IDENTIFIED BY 'x'");
         assert_eq!(drop_user_sql(Dialect::MySql, "app", Some("localhost")), "DROP USER 'app'@'localhost'");
+    }
+
+    #[tokio::test]
+    async fn confirm_modal_stays_within_viewport_for_wide_sql() {
+        let ctx = egui::Context::default();
+        let mut cfg = ConnectionConfig::new(DriverKind::Sqlite);
+        cfg.path = ":memory:".into();
+        let session = Arc::new(Session::open(cfg.clone()).await.unwrap());
+        let info = ModalInfo { session: &session, cfg: &cfg, current_db: "main", objects: &[], databases: &[], queries: &[] };
+        let wide_val = "x".repeat(2000);
+        let sql = format!("USE [ReconciliationConfig]; INSERT INTO [dbo].[ControlReport] ([Payload]) VALUES ('{wide_val}');");
+        let mut modal = Modal::confirm_send(sql.clone(), Gated::Query { tab: 1, sql }, false);
+
+        for time in [0.0, 1.0] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0))),
+                time: Some(time),
+                ..Default::default()
+            }, |_| {
+                show(&mut modal, &ctx, &info);
+            });
+            out.textures_delta.clear();
+            if time == 1.0 {
+                fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+                    match shape {
+                        egui::Shape::Text(t) => texts.push((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                        egui::Shape::Vec(shapes) => for s in shapes { collect(s, texts); },
+                        _ => {}
+                    }
+                }
+                let mut texts = Vec::new();
+                for entry in &out.shapes {
+                    collect(&entry.shape, &mut texts);
+                }
+                for label in ["Send queries to the server?", "Send", "Cancel"] {
+                    let (_, r) = texts.iter().find(|(s, _)| s == label).unwrap_or_else(|| panic!("missing {label}"));
+                    assert!(r.left() >= 0.0 && r.right() <= 1000.0, "{label} overflowed horizontally: {r:?}");
+                    assert!(r.top() >= 0.0 && r.bottom() <= 800.0, "{label} overflowed vertically: {r:?}");
+                }
+                let title_r = texts.iter().find(|(s, _)| s == "Send queries to the server?").unwrap().1;
+                let send_r = texts.iter().find(|(s, _)| s == "Send").unwrap().1;
+                assert!(send_r.right() - title_r.left() <= 640.0, "modal expanded too wide: title={title_r:?} send={send_r:?}");
+            }
+        }
     }
 }
