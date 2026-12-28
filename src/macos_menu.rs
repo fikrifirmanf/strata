@@ -26,6 +26,12 @@ impl NativeMenu {
         file.append(&new_window)?;
         append_action(&file, &mut items, "new_connection", "New Connection…")?;
         append_action(&file, &mut items, "new_query", "New Query")?;
+        let open_sql_file = MenuItem::with_id("open_sql_file", "Open SQL File…", true, Some(muda::accelerator::Accelerator::new(muda::accelerator::Modifiers::SUPER, muda::accelerator::Code::KeyO)));
+        items.push((open_sql_file.id().clone(), "open_sql_file".to_owned()));
+        file.append(&open_sql_file)?;
+        let save_sql_file_as = MenuItem::with_id("save_sql_file_as", "Save SQL File As…", true, Some(muda::accelerator::Accelerator::new(muda::accelerator::Modifiers::SUPER | muda::accelerator::Modifiers::SHIFT, muda::accelerator::Code::KeyS)));
+        items.push((save_sql_file_as.id().clone(), "save_sql_file_as".to_owned()));
+        file.append(&save_sql_file_as)?;
         append_action(&file, &mut items, "open_sqlite", "Open SQLite Database…")?;
         append_action(&file, &mut items, "new_sqlite", "New SQLite Database…")?;
         append_action(&file, &mut items, "close_connection", "Close Connection")?;

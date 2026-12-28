@@ -39,11 +39,11 @@ pub fn supported(cfg: &ConnectionConfig) -> bool {
 /// Conservatively allow data/query statements, never session controls or implicit-commit DDL.
 /// Lex before splitting so a control word hidden in an executable MySQL comment is rejected too.
 #[cfg(test)]
-fn validate(sql: &str) -> Result<()> {
+fn validate(sql: &str) -> Result<bool> {
     validate_for(sql, Dialect::Postgres)
 }
 
-fn validate_for(sql: &str, dialect: Dialect) -> Result<()> {
+fn validate_for(sql: &str, dialect: Dialect) -> Result<bool> {
     validate_access(sql, dialect, false)
 }
 
@@ -51,14 +51,14 @@ pub fn is_managed_read_only(sql: &str, dialect: Dialect) -> bool {
     validate_access(sql, dialect, true).is_ok()
 }
 
-fn validate_access(sql: &str, dialect: Dialect, read_only: bool) -> Result<()> {
-    validate_lex(sql, dialect, false, read_only)?;
+fn validate_access(sql: &str, dialect: Dialect, read_only: bool) -> Result<bool> {
+    let needs_tx = validate_lex(sql, dialect, false, read_only)?;
     // These engines permit session settings / string prefixes that change backslash escaping.
     // Both interpretations must be safe; never assume an unobserved server setting.
     if matches!(dialect, Dialect::Postgres | Dialect::MySql) {
-        validate_lex(sql, dialect, true, read_only)?;
+        return validate_lex(sql, dialect, true, read_only);
     }
-    Ok(())
+    Ok(needs_tx)
 }
 
 fn validate_lex(
@@ -66,7 +66,7 @@ fn validate_lex(
     dialect: Dialect,
     backslash_escapes: bool,
     read_only: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut words = Vec::new();
@@ -166,10 +166,24 @@ fn validate_lex(
         words.iter().any(|word| word != ";"),
         "No executable SQL statement"
     );
-    for statement in words
+    let mut needs_transaction = false;
+    for mut statement in words
         .split(|word| word == ";")
         .filter(|words| !words.is_empty())
     {
+        if dialect == Dialect::SqlServer {
+            while statement.first().map(String::as_str) == Some("USE") {
+                anyhow::ensure!(
+                    statement.len() >= 2,
+                    "This statement requires Auto-commit mode. Use Commit/Rollback in the toolbar for managed transactions"
+                );
+                statement = &statement[2..];
+            }
+            if statement.is_empty() {
+                continue;
+            }
+        }
+        needs_transaction = true;
         anyhow::ensure!(matches!(statement[0].as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH" | "VALUES" | "EXPLAIN"),
             "This statement requires Auto-commit mode. Use Commit/Rollback in the toolbar for managed transactions");
         let mut saw_select = false;
@@ -244,7 +258,7 @@ fn validate_lex(
             }
         }
     }
-    Ok(())
+    Ok(needs_transaction)
 }
 
 struct Connection {
@@ -320,7 +334,7 @@ impl ManagedQuery {
     }
 
     pub async fn execute_paged(&self, sql: &str, timeout_secs: u64, page_size: usize) -> Result<Vec<QueryResult>> {
-        validate_for(sql, self.cfg.driver.dialect())?;
+        let needs_transaction = validate_for(sql, self.cfg.driver.dialect())?;
         anyhow::ensure!(
             supported(&self.cfg),
             "Persistent manual transactions are unavailable for this connection"
@@ -363,7 +377,9 @@ impl ManagedQuery {
         );
         let session = connection.session.as_ref().expect("query connection open");
         let mut driver = session.driver.lock().await;
-        if !self.pending() {
+        let was_pending = self.pending();
+        let in_transaction = needs_transaction || was_pending;
+        if needs_transaction && !was_pending {
             self.set_state(TransactionState::Failed);
             let begin = db::sqlgen::transaction_words(session.dialect())
                 .0
@@ -379,17 +395,25 @@ impl ManagedQuery {
                 Ok(result) => result,
                 Err(_) => {
                     self.cancel();
-                    Err(anyhow::anyhow!("Query timed out after {timeout_secs} seconds; use Rollback before continuing"))
+                    let msg = if in_transaction {
+                        format!("Query timed out after {timeout_secs} seconds; use Rollback before continuing")
+                    } else {
+                        format!("Query timed out after {timeout_secs} seconds")
+                    };
+                    Err(anyhow::anyhow!(msg))
                 }
             }
         } else {
             driver.execute_paged(sql, page_size).await
         };
-        if result.is_err() || self.cancelled.load(Ordering::SeqCst) {
+        if in_transaction && (result.is_err() || self.cancelled.load(Ordering::SeqCst)) {
             self.set_state(TransactionState::Failed);
         }
         if self.cancelled.load(Ordering::SeqCst) && result.is_ok() {
-            anyhow::bail!("Query cancelled; use Rollback before continuing");
+            if in_transaction {
+                anyhow::bail!("Query cancelled; use Rollback before continuing");
+            }
+            anyhow::bail!("Query cancelled");
         }
         result
     }
@@ -545,6 +569,100 @@ mod tests {
             Dialect::MySql
         )
         .is_err());
+    }
+
+    #[test]
+    fn sqlserver_permits_leading_use_in_managed_transactions() {
+        assert!(!validate_for("USE [ReconciliationConfig];", Dialect::SqlServer).unwrap());
+        assert!(!validate_for("USE [Db1]; USE [Db2];", Dialect::SqlServer).unwrap());
+        assert!(validate_for("USE [ReconciliationConfig]; INSERT INTO [dbo].[ControlReport] (a) VALUES (1);", Dialect::SqlServer).unwrap());
+        assert!(validate_for("USE [ReconciliationConfig]\nINSERT INTO [dbo].[ControlReport] (a) VALUES (1)", Dialect::SqlServer).unwrap());
+        assert!(validate_for("USE [ReconciliationConfig]; SELECT 1;", Dialect::SqlServer).unwrap());
+        assert!(is_managed_read_only("USE [ReconciliationConfig]; SELECT 1;", Dialect::SqlServer));
+        assert!(!is_managed_read_only("USE [ReconciliationConfig]; INSERT INTO t (a) VALUES (1);", Dialect::SqlServer));
+        for sql in [
+            "USE;",
+            "USE [ReconciliationConfig]; DROP TABLE t;",
+            "USE [ReconciliationConfig]; COMMIT;",
+            "USE [ReconciliationConfig]\nCOMMIT",
+        ] {
+            assert!(validate_for(sql, Dialect::SqlServer).is_err(), "must reject {sql}");
+        }
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            assert!(validate_for("USE other;", dialect).is_err(), "must reject USE for {dialect:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlserver_use_only_stays_idle_and_keeps_database_for_next_transaction() {
+        struct MockMsDriver {
+            log: Arc<Mutex<Vec<String>>>,
+            db: String,
+        }
+
+        #[async_trait::async_trait]
+        impl Driver for MockMsDriver {
+            fn kind(&self) -> DriverKind { DriverKind::SqlServer }
+            fn current_database(&self) -> String { self.db.clone() }
+            async fn switch_database(&mut self, db: &str) -> Result<()> {
+                self.db = db.to_string();
+                Ok(())
+            }
+            async fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+                self.log.lock().unwrap().push(sql.to_string());
+                if sql.contains("MissingDb") {
+                    anyhow::bail!("database not found");
+                }
+                if sql.starts_with("USE [") {
+                    self.db = sql.trim_end_matches(';').trim_start_matches("USE [").trim_end_matches(']').to_string();
+                }
+                Ok(vec![QueryResult::message("ok")])
+            }
+        }
+
+        let (sqlite_cfg, _) = file_connection().await;
+        let mut session = Session::open(sqlite_cfg).await.unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        session.driver = Arc::new(tokio::sync::Mutex::new(Box::new(MockMsDriver {
+            log: log.clone(),
+            db: "master".into(),
+        })));
+        session.cfg.driver = DriverKind::SqlServer;
+
+        let mut cfg = ConnectionConfig::new(DriverKind::SqlServer);
+        cfg.host = "127.0.0.1".into();
+        let query = ManagedQuery::new(cfg, "dbo".into());
+        query.connection.lock().await.session = Some(session);
+
+        query.execute("USE [ReconciliationConfig];", 5).await.unwrap();
+        assert_eq!(query.state(), TransactionState::Idle);
+        assert!(!query.pending());
+        assert_eq!(*log.lock().unwrap(), vec!["USE [ReconciliationConfig];"]);
+
+        assert!(query.execute("USE [MissingDb];", 5).await.is_err());
+        assert_eq!(query.state(), TransactionState::Idle);
+        assert!(!query.pending());
+
+        query.execute("INSERT INTO [dbo].[ControlReport] (a) VALUES (1);", 5).await.unwrap();
+        assert_eq!(query.state(), TransactionState::Active);
+        assert!(query.pending());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "USE [ReconciliationConfig];",
+                "USE [MissingDb];",
+                "BEGIN TRANSACTION",
+                "INSERT INTO [dbo].[ControlReport] (a) VALUES (1);",
+            ]
+        );
+
+        query.execute("USE [OtherDb];", 5).await.unwrap();
+        assert_eq!(query.state(), TransactionState::Active);
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|s| s.as_str() == "BEGIN TRANSACTION").count(),
+            1
+        );
+        query.connection.lock().await.session.take();
     }
 
     #[test]

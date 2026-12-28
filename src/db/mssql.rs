@@ -56,7 +56,7 @@ fn cursor_compatible(sql: &str) -> bool {
     let selects = words.iter().filter(|word| *word == "SELECT").count();
     let unions = words.iter().filter(|word| matches!(word.as_str(), "UNION" | "INTERSECT" | "EXCEPT")).count();
     selects == unions + 1
-        && !words.iter().any(|word| matches!(word.as_str(), "RETURN" | "GOTO" | "IF" | "WHILE"))
+        && !words.iter().any(|word| matches!(word.as_str(), "RETURN" | "GOTO" | "IF" | "WHILE" | "USE"))
         && !words.windows(2).any(|pair| pair[0] == "FOR" && matches!(pair[1].as_str(), "XML" | "JSON" | "BROWSE"))
 }
 
@@ -293,4 +293,15 @@ impl MsDriver {
         Ok(out)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_rejects_use_prefix() {
+        assert!(cursor_compatible("SELECT 1"));
+        assert!(!cursor_compatible("USE [ReconciliationConfig]\nSELECT 1"));
+    }
 }

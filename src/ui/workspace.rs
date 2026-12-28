@@ -83,6 +83,9 @@ pub enum WsAction {
     OpenObject { obj: DbObject, structure: bool, new_tab: bool },
     OpenTableFiltered { table: TableRef, column: String, value: Option<String> },
     OpenQuery { sql: String, title: Option<String>, run: bool },
+    OpenSqlFile,
+    OpenSqlFilePath(std::path::PathBuf),
+    OpenSqlInEditor { path: Option<std::path::PathBuf>, sql: String },
     RunQuery { tab_id: u64, sql: String },
     SetAutoCommit { tab: u64, enabled: bool },
     ResolveUncertain(u64),
@@ -91,6 +94,8 @@ pub enum WsAction {
     RequestCommit(u64),
     PreviewCommit(u64),
     SaveQuery(u64),
+    SaveQueryAsFile(u64),
+    ReloadSqlFile(u64),
     ExportTable(TableRef, BrowseRequest),
     ExportResult { columns: Vec<String>, rows: Vec<Vec<Cell>> },
     QuickLookText { title: String, text: String },
@@ -167,7 +172,7 @@ impl Tab {
     fn dirty(&self) -> bool {
         match &self.kind {
             TabKind::Table(t) => t.has_changes(),
-            TabKind::Query(q) => q.has_pending_transaction() || (q.dirty && q.saved_id.is_some()),
+            TabKind::Query(q) => q.has_pending_transaction() || (q.dirty && (q.saved_id.is_some() || q.file_path.is_some())),
             _ => false,
         }
     }
@@ -569,6 +574,44 @@ impl Workspace {
         id
     }
 
+    pub fn open_sql_in_editor(&mut self, path: Option<std::path::PathBuf>, sql: String) -> u64 {
+        if let Some(ref p) = path {
+            let target = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if let Some(i) = self.tabs.iter().position(|t| match &t.kind {
+                TabKind::Query(q) => q.file_path.as_ref().is_some_and(|existing| {
+                    std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf()) == target
+                }),
+                _ => false,
+            }) {
+                self.active = i;
+                return self.tabs[i].id;
+            }
+        }
+        if let Some(Tab { id, kind: TabKind::Query(q) }) = self.tabs.get_mut(self.active) {
+            if q.is_blank_scratch() {
+                if let Some(p) = path {
+                    q.attach_file(p, sql);
+                } else {
+                    q.sql = sql;
+                    q.editor.reset_cursor();
+                    q.dirty = false;
+                }
+                return *id;
+            }
+        }
+        let id = self.new_id();
+        let tab = match path {
+            Some(p) => QueryTab::from_file(id, p, sql),
+            None => {
+                let n = self.tabs.iter().filter(|t| matches!(t.kind, TabKind::Query(_))).count() + 1;
+                QueryTab::new(id, format!("Query {n}"), sql)
+            }
+        };
+        self.tabs.push(Tab { id, kind: TabKind::Query(Box::new(tab)) });
+        self.active = self.tabs.len() - 1;
+        id
+    }
+
     #[cfg(target_os = "macos")]
     pub fn handle_native_menu(&mut self, action: &str, sh: &mut Shared, ctx: &egui::Context) {
         match action {
@@ -576,6 +619,12 @@ impl Workspace {
             "saved_queries" => self.sidebar_mode = SidebarMode::Queries,
             "history" => self.sidebar_mode = SidebarMode::History,
             "new_query" => { self.open_query(String::new(), None); }
+            "open_sql_file" => self.handle(WsAction::OpenSqlFile, sh, ctx),
+            "save_sql_file_as" => {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| matches!(t.kind, TabKind::Query(_))) {
+                    self.handle(WsAction::SaveQueryAsFile(tab.id), sh, ctx);
+                }
+            }
             "close_connection" => *sh.workspace_command = Some(WorkspaceCommand::Close(self.cfg.id)),
             "reconnect" => self.reconnect(ctx),
             "console" => self.console = !self.console,
@@ -594,7 +643,7 @@ impl Workspace {
                 let version = self.session.as_ref().and_then(|session| session.server_version.clone()).unwrap_or_else(|| "Version unavailable".into());
                 self.handle(WsAction::QuickLookText { title: "Connection information".into(), text: format!("{}\n{}\nDatabase: {}\nSchema: {}\nServer: {}", self.cfg.display_name(), self.cfg.driver.label(), self.current_db, self.schema, version) }, sh, ctx);
             }
-            "shortcuts" => self.handle(WsAction::QuickLookText { title: "Keyboard shortcuts".into(), text: "⌘T  New query\n⌘P  Find tables and commands\n⌘K  Switch database\n⌘Enter  Run statement\n⌘Shift+Enter  Run all\n⌘S  Review changes or save query\n⌘R  Reload table\nSpace  Quick Look".into() }, sh, ctx),
+            "shortcuts" => self.handle(WsAction::QuickLookText { title: "Keyboard shortcuts".into(), text: "⌘T  New query\n⌘O  Open SQL file\n⌘P  Find tables and commands\n⌘K  Switch database\n⌘Enter  Run statement\n⌘Shift+Enter  Run all\n⌘S  Review changes or save query/file\n⌘Shift+S  Save SQL file as\n⌘R  Reload table\nSpace  Quick Look".into() }, sh, ctx),
             _ => {}
         }
     }
@@ -930,6 +979,20 @@ impl Workspace {
                     self.handle(WsAction::RunQuery { tab_id: id, sql }, sh, ctx);
                 }
             }
+            WsAction::OpenSqlFile => {
+                if let Some(path) = rfd::FileDialog::new().add_filter("SQL", crate::export::SQL_FILE_EXTENSIONS).pick_file() {
+                    self.handle(WsAction::OpenSqlFilePath(path), sh, ctx);
+                }
+            }
+            WsAction::OpenSqlFilePath(path) => match crate::export::read_sql_file(&path) {
+                Ok(sql) => {
+                    self.open_sql_in_editor(Some(path), sql);
+                }
+                Err(e) => sh.toasts.error(format!("Couldn't open SQL file: {e:#}")),
+            },
+            WsAction::OpenSqlInEditor { path, sql } => {
+                self.open_sql_in_editor(path, sql);
+            }
             WsAction::RunQuery { tab_id, sql } => {
                 if !self.context_ready { sh.toasts.info("Wait for the database connection to finish loading"); return; }
                 if sql.trim().is_empty() {
@@ -959,6 +1022,16 @@ impl Workspace {
             WsAction::SaveQuery(id) => {
                 if let Some(i) = self.tab_index(id) {
                     if let TabKind::Query(q) = &mut self.tabs[i].kind {
+                        if let Some(path) = q.file_path.clone() {
+                            match crate::export::write_sql_file(&path, &q.sql) {
+                                Ok(()) => {
+                                    q.dirty = false;
+                                    sh.toasts.success(format!("Saved {}", q.title));
+                                }
+                                Err(e) => sh.toasts.error(format!("Couldn't save file: {e:#}")),
+                            }
+                            return;
+                        }
                         if let Some(sid) = q.saved_id {
                             if let Some(sq) = sh.queries.iter_mut().find(|s| s.id == sid) {
                                 sq.sql = q.sql.clone();
@@ -971,6 +1044,48 @@ impl Workspace {
                         }
                         self.modal = Some(Modal::SaveQuery { tab: id, name: q.title.clone(), shared: false });
                     }
+                }
+            }
+            WsAction::SaveQueryAsFile(id) => {
+                let Some(i) = self.tab_index(id) else { return };
+                let TabKind::Query(q) = &self.tabs[i].kind else { return };
+                let default_name = q
+                    .file_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{}.sql", q.title.replace(['/', '\\', ':'], "_")));
+                let Some(path) = rfd::FileDialog::new().add_filter("SQL", &["sql"]).set_file_name(default_name).save_file() else { return };
+                let sql = q.sql.clone();
+                match crate::export::write_sql_file(&path, &sql) {
+                    Ok(()) => {
+                        if let TabKind::Query(q) = &mut self.tabs[i].kind {
+                            let title = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("script.sql").to_string();
+                            q.file_path = Some(path);
+                            q.title = title;
+                            q.saved_id = None;
+                            q.dirty = false;
+                            sh.toasts.success(format!("Saved {}", q.title));
+                        }
+                    }
+                    Err(e) => sh.toasts.error(format!("Couldn't save file: {e:#}")),
+                }
+            }
+            WsAction::ReloadSqlFile(id) => {
+                let Some(i) = self.tab_index(id) else { return };
+                let Some(path) = (match &self.tabs[i].kind {
+                    TabKind::Query(q) => q.file_path.clone(),
+                    _ => None,
+                }) else { return };
+                match crate::export::read_sql_file(&path) {
+                    Ok(sql) => {
+                        if let TabKind::Query(q) = &mut self.tabs[i].kind {
+                            q.attach_file(path, sql);
+                            sh.toasts.success(format!("Reloaded {}", q.title));
+                        }
+                    }
+                    Err(e) => sh.toasts.error(format!("Couldn't reload file: {e:#}")),
                 }
             }
             WsAction::ExportTable(t, req) => self.modal = Some(Modal::export_table(t, req, sh.settings.csv_delimiter)),
@@ -1190,6 +1305,37 @@ impl Workspace {
             }
         }
 
+        let (hovered_files, dropped_files) = ctx.input(|i| (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
+        if !hovered_files.is_empty() {
+            let pal = p();
+            let rect = ctx.content_rect().shrink(24.0);
+            egui::Area::new(egui::Id::unique(("sql-drop-overlay", self.cfg.id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.min)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(pal.surface.r(), pal.surface.g(), pal.surface.b(), 230))
+                        .stroke(egui::Stroke::new(2.0, pal.accent))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_size(rect.size());
+                            ui.centered_and_justified(|ui| {
+                                ui.label(RichText::new("Drop SQL file to open in editor").size(18.0).strong().color(pal.text));
+                            });
+                        });
+                });
+        }
+        for file in dropped_files {
+            let path = file.path();
+            if crate::export::is_sql_script_path(path) {
+                actions.push(WsAction::OpenSqlFilePath(path.to_path_buf()));
+            } else {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                actions.push(WsAction::Toast(ToastKind::Info, format!("Unsupported file type: {name}")));
+            }
+        }
+
         for a in actions {
             self.handle(a, sh, &ctx);
         }
@@ -1294,6 +1440,10 @@ impl Workspace {
                         if ui.button("New window  Ctrl+Shift+N").clicked() { *sh.app_request = Some(AppRequest::NewWindow); ui.close(); }
                         if ui.button("New connection…").clicked() { *sh.show_home = true; ui.close(); }
                         if ui.button("New query  ⌘T").clicked() { actions.push(WsAction::OpenQuery { sql: String::new(), title: None, run: false }); ui.close(); }
+                        if ui.button("Open SQL file…  ⌘O").clicked() { actions.push(WsAction::OpenSqlFile); ui.close(); }
+                        if let Some(Tab { id, kind: TabKind::Query(_) }) = self.tabs.get(self.active) {
+                            if ui.button("Save SQL file as…  ⌘⇧S").clicked() { actions.push(WsAction::SaveQueryAsFile(*id)); ui.close(); }
+                        }
                         if ui.button("Import data…").clicked() { actions.push(WsAction::ShowModal(Box::new(Modal::import_csv(self.schema.clone(), sh.settings.csv_delimiter)))); ui.close(); }
                         if ui.button("Export tables…").clicked() { actions.push(WsAction::ShowModal(Box::new(Modal::export_tables(self.objects.iter().filter(|o| o.kind == ObjectKind::Table).cloned().collect())))); ui.close(); }
                         ui.separator();
@@ -1319,9 +1469,12 @@ impl Workspace {
                     });
                     ui.menu_button("Database", |ui| self.more_menu(ui, sh, actions));
                     ui.menu_button("Query", |ui| {
+                        if ui.button("Open SQL file…").clicked() { actions.push(WsAction::OpenSqlFile); ui.close(); }
                         if let Some(Tab { id, kind: TabKind::Query(q) }) = self.tabs.get(self.active) {
                             if ui.button("Run all statements").clicked() { actions.push(WsAction::RunQuery { tab_id: *id, sql: q.sql.clone() }); ui.close(); }
                             if ui.button("Save query…").clicked() { actions.push(WsAction::SaveQuery(*id)); ui.close(); }
+                            if ui.button("Save as SQL file…").clicked() { actions.push(WsAction::SaveQueryAsFile(*id)); ui.close(); }
+                            if q.file_path.is_some() && ui.button("Reload from disk").clicked() { actions.push(WsAction::ReloadSqlFile(*id)); ui.close(); }
                         } else { ui.label(dim("Open a query tab to run SQL")); }
                         if ui.button("Cancel running query").clicked() { self.cancel_active_query(); ui.close(); }
                     });
@@ -1330,7 +1483,7 @@ impl Workspace {
                             let version = self.session.as_ref().and_then(|s| s.server_version.clone()).unwrap_or_else(|| "Version unavailable".into());
                             actions.push(WsAction::QuickLookText { title: "Connection information".into(), text: format!("{}\n{}\nDatabase: {}\nSchema: {}\nServer: {}", self.cfg.display_name(), self.cfg.driver.label(), self.current_db, self.schema, version) }); ui.close();
                         }
-                        if ui.button("Keyboard shortcuts").clicked() { actions.push(WsAction::QuickLookText { title: "Keyboard shortcuts".into(), text: "⌘T  New query\n⌘P  Find tables and commands\n⌘K  Switch database\n⌘Enter  Run statement\n⌘Shift+Enter  Run all\n⌘S  Review changes or save query\n⌘R  Reload table\nSpace  Quick Look\nDouble-click a cell value to edit. Use the arrow to open a related row.".into() }); ui.close(); }
+                        if ui.button("Keyboard shortcuts").clicked() { actions.push(WsAction::QuickLookText { title: "Keyboard shortcuts".into(), text: "⌘T  New query\n⌘O  Open SQL file\n⌘P  Find tables and commands\n⌘K  Switch database\n⌘Enter  Run statement\n⌘Shift+Enter  Run all\n⌘S  Review changes or save query/file\n⌘Shift+S  Save SQL file as\n⌘R  Reload table\nSpace  Quick Look\nDouble-click a cell value to edit. Use the arrow to open a related row.".into() }); ui.close(); }
                         ui.separator();
                         if ui.button("Check for updates…").clicked() { *sh.app_request = Some(AppRequest::CheckForUpdates); ui.close(); }
                         if ui.button("About Strata").clicked() { *sh.app_request = Some(AppRequest::About); ui.close(); }
@@ -1607,6 +1760,7 @@ impl Workspace {
             }
         }
         item(ui, actions, "New query  ⌘T", WsAction::OpenQuery { sql: String::new(), title: None, run: false });
+        item(ui, actions, "Open SQL file…  ⌘O", WsAction::OpenSqlFile);
         item(ui, actions, "Relationship graph", WsAction::OpenDiagram);
         ui.menu_button("Metrics boards", |ui| {
             for b in sh.boards.iter().filter(|b| b.connection == self.cfg.id) {
@@ -2160,7 +2314,11 @@ impl Workspace {
                         }
                         paint_icon(ui.painter(), cr.shrink(5.0), Icon::Close, if hover_close { pal.text } else { pal.text_dim });
                     }
-                    let resp = resp.on_hover_text(&title);
+                    let tooltip = match &tab.kind {
+                        TabKind::Query(q) => q.file_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| title.clone()),
+                        _ => title.clone(),
+                    };
+                    let resp = resp.on_hover_text(&tooltip);
                     if resp.clicked() {
                         if hover_close {
                             close = Some(i);
@@ -2174,6 +2332,16 @@ impl Workspace {
                     resp.context_menu(|ui| {
                         if let TabKind::Table(table) = &tab.kind {
                             self.object_menu(ui, &table.obj, self.cfg.driver.dialect(), sh, actions);
+                            ui.separator();
+                        } else if let TabKind::Query(q) = &tab.kind {
+                            if ui.button("Save to SQL file…").clicked() {
+                                actions.push(WsAction::SaveQueryAsFile(tab.id));
+                                ui.close();
+                            }
+                            if q.file_path.is_some() && ui.button("Reload from disk").clicked() {
+                                actions.push(WsAction::ReloadSqlFile(tab.id));
+                                ui.close();
+                            }
                             ui.separator();
                         }
                         if ui.button("Close tab").clicked() {
@@ -2263,6 +2431,9 @@ impl Workspace {
         if ctx.input_mut(|i| i.consume_key(cmd, Key::E)) {
             actions.push(WsAction::OpenQuery { sql: String::new(), title: None, run: false });
         }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::O)) {
+            actions.push(WsAction::OpenSqlFile);
+        }
         if ctx.input_mut(|i| i.consume_key(cmd, Key::W)) && !self.tabs.is_empty() {
             self.close_tab(self.active);
         }
@@ -2321,7 +2492,10 @@ impl Workspace {
                 }
             }
             TabKind::Query(_) => {
-                if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
+                // Check Cmd+Shift+S before Cmd+S so Shift isn't swallowed.
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::S)) {
+                    actions.push(WsAction::SaveQueryAsFile(id));
+                } else if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
                     actions.push(WsAction::SaveQuery(id));
                 }
             }
@@ -2694,5 +2868,87 @@ mod tests {
         assert!(fuzzy("user_accounts", "usac"));
         assert!(fuzzy("orders", "ord"));
         assert!(!fuzzy("orders", "xyz"));
+    }
+
+    #[test]
+    fn local_sql_file_open_save_reload_dedupe_and_blank_tab_reuse() {
+        let dir = std::env::temp_dir().join(format!("strata-sql-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("orders.sql");
+        let path_b = dir.join("users.sql");
+        std::fs::write(&path_a, "SELECT 1;\r\nSELECT 2;\r\n").unwrap();
+        std::fs::write(&path_b, "SELECT 3;\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut cfg = ConnectionConfig::new(DriverKind::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &ctx);
+        ws.connecting = None;
+        let store = Store::for_test(dir.join("store"));
+        let settings = Settings::default();
+        let mut queries = Vec::new();
+        let mut boards = Vec::new();
+        let mut toasts = Toasts::default();
+        let mut edit = None;
+        let mut switch = None;
+        let mut home = false;
+        let mut settings_open = false;
+        let mut command = None;
+        let mut create = None;
+        let mut app_request = None;
+        let mut sh = Shared {
+            store: &store, settings: &settings, queries: &mut queries, boards: &mut boards, toasts: &mut toasts,
+            edit_connection: &mut edit, workspace_choices: &[], switch_workspace: &mut switch, show_home: &mut home,
+            open_settings: &mut settings_open, workspace_command: &mut command, create_connection: &mut create, app_request: &mut app_request,
+        };
+
+        let scratch_id = ws.open_query(String::new(), None);
+        assert_eq!(ws.tabs.len(), 1);
+        ws.handle(WsAction::OpenSqlFilePath(path_a.clone()), &mut sh, &ctx);
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].id, scratch_id);
+        let TabKind::Query(q) = &ws.tabs[0].kind else { panic!("expected query tab") };
+        assert_eq!(q.title, "orders.sql");
+        assert_eq!(q.file_path.as_deref(), Some(path_a.as_path()));
+        assert_eq!(q.sql, "SELECT 1;\nSELECT 2;\n");
+        assert!(!q.dirty);
+        assert!(!ws.tabs[0].dirty());
+
+        if let TabKind::Query(q) = &mut ws.tabs[0].kind {
+            q.sql.push_str("SELECT 4;\n");
+            q.dirty = true;
+        }
+        assert!(ws.tabs[0].dirty());
+        ws.handle(WsAction::SaveQuery(scratch_id), &mut sh, &ctx);
+        assert!(!ws.tabs[0].dirty());
+        assert!(ws.modal.is_none(), "file-backed Save must not open the Saved Queries modal");
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), "SELECT 1;\nSELECT 2;\nSELECT 4;\n");
+
+        ws.handle(WsAction::OpenSqlFilePath(path_b.clone()), &mut sh, &ctx);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.tabs[1].title(), "users.sql");
+
+        ws.handle(WsAction::OpenSqlFilePath(path_a.clone()), &mut sh, &ctx);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active, 0);
+
+        std::fs::write(&path_a, "SELECT 99;\n").unwrap();
+        if let TabKind::Query(q) = &mut ws.tabs[0].kind {
+            q.dirty = true;
+        }
+        ws.handle(WsAction::ReloadSqlFile(scratch_id), &mut sh, &ctx);
+        let TabKind::Query(q) = &ws.tabs[0].kind else { panic!("expected query tab") };
+        assert_eq!(q.sql, "SELECT 99;\n");
+        assert!(!q.dirty);
+
+        ws.handle(WsAction::OpenSqlInEditor { path: None, sql: "SELECT 'dump';".into() }, &mut sh, &ctx);
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(ws.active, 2);
+        let TabKind::Query(q) = &ws.tabs[2].kind else { panic!("expected query tab") };
+        assert!(q.file_path.is_none());
+        assert_eq!(q.sql, "SELECT 'dump';");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

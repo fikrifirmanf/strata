@@ -82,6 +82,7 @@ The driver picker filters OLTP databases, OLAP/warehouses and operational stores
 - Suggestions appear while typing; use arrows and Tab/Enter, or click a suggestion. Ctrl+Space opens suggestions on demand.
 - Native PostgreSQL, MySQL/MariaDB, file-backed SQLite and SQL Server query tabs start transactions automatically. Changes stay pending until **Commit** or **Rollback**; **Auto-commit** restores immediate execution. Each manual query tab has its own connection, separate from grid edits and other tabs. Closing, reconnecting or changing database/schema asks how to resolve pending work. DDL and transaction/session-control scripts require Auto-commit mode; MySQL rollback requires transactional tables. Other drivers and in-memory SQLite retain immediate execution.
 - Run current statement or selection (⌘↩), run all (⌘⇧↩), stop (⌘.), explain, format (⌘⇧F), toggle comment (⌘/).
+- Open local `.sql`/`.psql`/`.ddl`/`.dml`/`.txt` scripts directly in the editor via **Open** (⌘O), drag-and-drop, or **Open in editor** from Import SQL dump (supports UTF-8/UTF-16 BOMs and LF/CRLF normalization), with save back to disk (⌘S), save as (⌘⇧S) and reload from disk.
 - Auto-closing brackets and quotes, optional keyword upper-casing.
 - `:name` query parameters with a prompt.
 - One result card per statement, with table and chart views; results sort locally and can be exported.

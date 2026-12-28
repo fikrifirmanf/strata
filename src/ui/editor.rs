@@ -389,6 +389,15 @@ impl SqlEditor {
         Self { id, completion: None, cursor_char: 0, selection_chars: None, pending_cursor: None, dismissed_at: None, catalog_pending: false }
     }
 
+    pub fn reset_cursor(&mut self) {
+        self.cursor_char = 0;
+        self.selection_chars = None;
+        self.pending_cursor = Some((0, 0));
+        self.completion = None;
+        self.dismissed_at = None;
+        self.catalog_pending = false;
+    }
+
     /// Byte range of the statement under the cursor.
     pub fn current_statement(&self, text: &str) -> Option<(usize, usize)> {
         let cursor = char_to_byte(text, self.cursor_char);

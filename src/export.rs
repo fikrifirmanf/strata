@@ -1,4 +1,4 @@
-//! Export (CSV, JSON, SQL, Markdown, Excel) and import (CSV, JSON) of tabular data.
+//! Export (CSV, JSON, SQL, Markdown, Excel), import (CSV, JSON) and SQL script file I/O.
 
 use crate::db::{sqlgen, TableRef};
 use crate::model::Dialect;
@@ -160,6 +160,42 @@ fn write_xlsx(path: &Path, names: &[String], rows: &Rows) -> Result<()> {
     Ok(())
 }
 
+pub const SQL_FILE_EXTENSIONS: &[&str] = &["sql", "psql", "ddl", "dml", "txt"];
+
+pub fn is_sql_script_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SQL_FILE_EXTENSIONS.iter().any(|allowed| e.eq_ignore_ascii_case(allowed)))
+}
+
+/// Decodes a SQL script from UTF-8 or BOM-prefixed UTF-16 and normalizes line endings to `\n`.
+pub fn decode_sql_bytes(bytes: &[u8]) -> Result<String> {
+    let raw = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        std::str::from_utf8(rest).context("Invalid UTF-8 SQL script")?.to_string()
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        // SSMS commonly saves exported .sql scripts as UTF-16 LE.
+        anyhow::ensure!(rest.len() % 2 == 0, "Truncated UTF-16 LE SQL script");
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).context("Invalid UTF-16 LE SQL script")?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        anyhow::ensure!(rest.len() % 2 == 0, "Truncated UTF-16 BE SQL script");
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).context("Invalid UTF-16 BE SQL script")?
+    } else {
+        std::str::from_utf8(bytes).context("Invalid UTF-8 SQL script")?.to_string()
+    };
+    Ok(raw.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+pub fn read_sql_file(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("Can't read {}", path.display()))?;
+    decode_sql_bytes(&bytes).with_context(|| format!("Can't decode {}", path.display()))
+}
+
+pub fn write_sql_file(path: &Path, sql: &str) -> Result<()> {
+    std::fs::write(path, sql).with_context(|| format!("Can't write {}", path.display()))
+}
+
 /// Reads a CSV file: (header, rows). Without a header row, columns are named c1..cn.
 pub fn read_csv(path: &Path, delimiter: u8, has_header: bool) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let mut rdr = csv::ReaderBuilder::new().delimiter(delimiter).has_headers(has_header).flexible(true).from_path(path)?;
@@ -256,6 +292,53 @@ mod tests {
         let xlsx = dir.join("x.xlsx");
         write_file(&xlsx, &n, &r, &ExportOptions { format: ExportFormat::Excel, ..Default::default() }, None).unwrap();
         assert!(std::fs::metadata(&xlsx).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sql_script_extension_check_is_case_insensitive() {
+        assert!(is_sql_script_path(Path::new("query.sql")));
+        assert!(is_sql_script_path(Path::new("MIGRATION.SQL")));
+        assert!(is_sql_script_path(Path::new("dump.psql")));
+        assert!(is_sql_script_path(Path::new("schema.ddl")));
+        assert!(is_sql_script_path(Path::new("seed.dml")));
+        assert!(is_sql_script_path(Path::new("notes.txt")));
+        assert!(!is_sql_script_path(Path::new("data.csv")));
+        assert!(!is_sql_script_path(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn decode_sql_bytes_handles_utf8_boms_utf16_and_line_endings() {
+        assert_eq!(decode_sql_bytes(b"SELECT 1;\r\nSELECT 2;\rSELECT 3;").unwrap(), "SELECT 1;\nSELECT 2;\nSELECT 3;");
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("SELECT 'ok';\r\n".as_bytes());
+        assert_eq!(decode_sql_bytes(&utf8_bom).unwrap(), "SELECT 'ok';\n");
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in "SELECT 1;\r\n".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_sql_bytes(&utf16_le).unwrap(), "SELECT 1;\n");
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for u in "SELECT 2;\r\n".encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_sql_bytes(&utf16_be).unwrap(), "SELECT 2;\n");
+
+        assert!(decode_sql_bytes(&[0xFF, 0xFE, 0x00]).is_err());
+        assert!(decode_sql_bytes(&[0xFE, 0xFF, 0x00]).is_err());
+        assert!(decode_sql_bytes(&[0xFF, 0x80, 0x81]).is_err());
+    }
+
+    #[test]
+    fn sql_script_file_round_trips() {
+        let dir = std::env::temp_dir().join(format!("strata-sql-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("script.sql");
+        write_sql_file(&path, "SELECT 1;\nSELECT 2;\n").unwrap();
+        assert_eq!(read_sql_file(&path).unwrap(), "SELECT 1;\nSELECT 2;\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

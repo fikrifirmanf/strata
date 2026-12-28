@@ -209,12 +209,21 @@ pub struct QueryTab {
     pub transaction_error: Option<String>,
     running_sql: String,
     pub saved_id: Option<uuid::Uuid>,
+    pub file_path: Option<std::path::PathBuf>,
     pub dirty: bool,
     /// Elapsed milliseconds of recent runs of this tab, newest last.
     pub runs: Vec<u64>,
     ask: String,
     ask_task: Option<Task<anyhow::Result<String>>>,
     ask_answer: Option<Result<String, String>>,
+}
+
+fn script_title(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("script.sql")
+        .to_string()
 }
 
 impl QueryTab {
@@ -234,12 +243,39 @@ impl QueryTab {
             transaction_error: None,
             running_sql: String::new(),
             saved_id: None,
+            file_path: None,
             dirty: false,
             runs: vec![],
             ask: String::new(),
             ask_task: None,
             ask_answer: None,
         }
+    }
+
+    pub fn from_file(id: u64, path: std::path::PathBuf, sql: String) -> Self {
+        let mut tab = Self::new(id, script_title(&path), sql);
+        tab.file_path = Some(path);
+        tab
+    }
+
+    pub fn is_blank_scratch(&self) -> bool {
+        self.sql.trim().is_empty()
+            && !self.dirty
+            && self.file_path.is_none()
+            && self.saved_id.is_none()
+            && !self.is_running()
+            && !self.has_pending_transaction()
+            && self.results.is_empty()
+            && self.messages.is_empty()
+    }
+
+    pub fn attach_file(&mut self, path: std::path::PathBuf, sql: String) {
+        self.title = script_title(&path);
+        self.sql = sql;
+        self.file_path = Some(path);
+        self.saved_id = None;
+        self.dirty = false;
+        self.editor.reset_cursor();
     }
 
     pub fn is_running(&self) -> bool {
@@ -425,11 +461,18 @@ impl QueryTab {
                         cx.actions.push(WsAction::RunQuery { tab_id: self.id, sql: self.sql.clone() });
                     }
                 }
+                if super::btn(ui, "Open", super::BtnKind::Secondary).on_hover_text("Open SQL file… (⌘O)").clicked() {
+                    cx.actions.push(WsAction::OpenSqlFile);
+                }
                 if !matches!(dialect, Dialect::Redis | Dialect::Mongo) && super::btn(ui, "Format", super::BtnKind::Secondary).on_hover_text("Format (⌘⇧F)").clicked() {
                     self.editor.format(&mut self.sql, cx.settings.uppercase_keywords, cx.settings.tab_width);
                     self.dirty = true;
                 }
-                if super::btn(ui, if self.saved_id.is_some() { "Saved" } else { "Save" }, super::BtnKind::Secondary).on_hover_text("Save to Queries (⌘S)").clicked() {
+                let (save_label, save_hint) = match &self.file_path {
+                    Some(path) => (if self.dirty { "Save" } else { "Saved" }, format!("Save to {} (⌘S)", path.display())),
+                    None => (if self.saved_id.is_some() { "Saved" } else { "Save" }, "Save to Queries (⌘S)".to_string()),
+                };
+                if super::btn(ui, save_label, super::BtnKind::Secondary).on_hover_text(save_hint).clicked() {
                     cx.actions.push(WsAction::SaveQuery(self.id));
                 }
                 if let Some(prefix) = explain_prefix(dialect) {
@@ -474,6 +517,41 @@ impl QueryTab {
             });
         });
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, super::line()));
+
+        if let Some(path) = self.file_path.clone() {
+            let full_path = path.display().to_string();
+            let bar = egui::Frame::new()
+                .fill(pal.sidebar)
+                .inner_margin(egui::Margin { left: 12, right: 12, top: 2, bottom: 2 })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Folder, pal.text_dim);
+                        let path_budget = (ui.available_width() - if self.dirty { 230.0 } else { 160.0 }).max(80.0);
+                        let shown = super::home::ellipsize_to(ui.painter(), &full_path, egui::FontId::monospace(11.5), path_budget);
+                        let path_resp = ui.add(egui::Label::new(RichText::new(shown).font(egui::FontId::monospace(11.5)).color(pal.text_dim)).sense(egui::Sense::click()));
+                        if path_resp.on_hover_text(format!("{full_path}\nClick to copy path")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            super::copy(cx.ctx, full_path.clone());
+                            cx.actions.push(WsAction::Toast(ToastKind::Info, "Copied file path".into()));
+                        }
+                        if self.dirty {
+                            ui.label(faint("Modified").size(11.5));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if super::btn(ui, "Reload", super::BtnKind::Ghost).on_hover_text("Reload script from disk").clicked() {
+                                cx.actions.push(WsAction::ReloadSqlFile(self.id));
+                            }
+                            if super::btn(ui, "Save as…", super::BtnKind::Ghost).on_hover_text("Save to a different SQL file (⌘⇧S)").clicked() {
+                                cx.actions.push(WsAction::SaveQueryAsFile(self.id));
+                            }
+                        });
+                    });
+                });
+            ui.painter().hline(bar.response.rect.x_range(), bar.response.rect.bottom() - 0.5, Stroke::new(1.0, super::line()));
+        }
 
         let has_results = !self.results.is_empty() || !self.messages.is_empty();
         let mut ev = Default::default();
@@ -581,50 +659,99 @@ impl QueryTab {
         let pal = p();
         let many = self.results.len() + usize::from(!self.messages.is_empty()) > 1;
         if !many && self.results.len() == 1 && self.messages.is_empty() {
-            self.cell_ui(ui, cx, 0, false);
+            if self.cell_ui(ui, cx, 0, false) {
+                self.results.remove(0);
+            }
             return;
         }
+        let panel_w = ui.available_width().max(120.0);
+        let mut clear_messages = false;
+        let mut close_result: Option<usize> = None;
         egui::ScrollArea::vertical().id_salt(("cells", self.id)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if !self.messages.is_empty() {
                     let failed = self.messages.iter().any(|(ok, _)| !ok);
                     let tone = if failed { pal.danger } else { pal.success };
+                    let card_w = (panel_w - 24.0 - 14.0).max(120.0);
+                    let inner_w = (card_w - 28.0).max(80.0);
+                    let text_col_w = (inner_w - 40.0).max(60.0);
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 22))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 70)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 10 })
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (ok, m) in &self.messages {
-                                ui.horizontal_top(|ui| {
-                                    ui.label(RichText::new(if *ok { "✓" } else { "✗" }).color(if *ok { pal.success } else { pal.danger }));
-                                    ui.add(egui::Label::new(RichText::new(m).font(egui::FontId::monospace(12.0)).color(if *ok { pal.text } else { super::readable_on_tint(pal.danger) })).wrap());
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 22))
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 70)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.allocate_ui(vec2(text_col_w, 0.0), |ui| {
+                                            ui.set_max_width(text_col_w);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 6.0;
+                                                for (ok, m) in &self.messages {
+                                                    ui.horizontal_top(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        let (ir, _) = ui.allocate_exact_size(vec2(12.0, 15.0), egui::Sense::hover());
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            egui::Rect::from_center_size(ir.center(), vec2(12.0, 12.0)),
+                                                            if *ok { Icon::Check } else { Icon::Close },
+                                                            if *ok { pal.success } else { pal.danger },
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(m)
+                                                                    .font(egui::FontId::monospace(12.0))
+                                                                    .color(if *ok { pal.text } else { super::readable_on_tint(pal.danger) }),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
+                                                }
+                                                if failed {
+                                                    ui.horizontal(|ui| {
+                                                        if ui.small_button("Copy error").clicked() {
+                                                            ui.ctx().copy_text(self.messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n"));
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                            if super::tool_button(ui, Icon::Close, "Close messages", false).clicked() {
+                                                clear_messages = true;
+                                            }
+                                        });
+                                    });
                                 });
-                            }
-                            if failed {
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Copy error").clicked() {
-                                        ui.ctx().copy_text(self.messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n"));
-                                    }
-                                });
-                            }
                         });
-                    ui.add_space(10.0);
                 }
                 let n = self.results.len();
                 for idx in 0..n {
-                    self.cell_ui(ui, cx, idx, many);
+                    if self.cell_ui(ui, cx, idx, many) {
+                        close_result = Some(idx);
+                    }
                 }
             });
         });
+        if clear_messages {
+            self.messages.clear();
+        }
+        if let Some(idx) = close_result {
+            self.results.remove(idx);
+        }
     }
 
-    fn cell_ui(&mut self, ui: &mut Ui, cx: &mut TabCtx, idx: usize, many: bool) {
+    fn cell_ui(&mut self, ui: &mut Ui, cx: &mut TabCtx, idx: usize, many: bool) -> bool {
         let pal = p();
         let id = self.id;
         let rv = &mut self.results[idx];
+        let mut close = false;
         egui::Frame::new().show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Result header: 40 px on s1 between hairlines.
@@ -647,9 +774,12 @@ impl QueryTab {
                     if let Some(error) = &rv.page_error {
                         ui.label(RichText::new("Loading stopped").size(12.0).color(pal.danger)).on_hover_text(error);
                     }
-                    let w = (ui.available_width() - 230.0).max(40.0);
+                    let w = (ui.available_width() - 276.0).max(40.0);
                     ui.add_sized([w, 18.0], egui::Label::new(RichText::new(crate::db::sqlgen::ellipsize(&rv.result.sql.replace('\n', " "), 160)).font(egui::FontId::monospace(12.0)).color(pal.text_faint)).truncate());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if super::tool_button(ui, Icon::Close, "Close result", false).clicked() {
+                            close = true;
+                        }
                         if super::tool_button(ui, Icon::Export, "Export this result…", false).clicked() {
                             cx.actions.push(WsAction::ExportResult { columns: rv.result.columns.clone(), rows: rv.rows.clone() });
                         }
@@ -716,6 +846,7 @@ impl QueryTab {
                 }
             }
         });
+        close
     }
 }
 
@@ -956,5 +1087,66 @@ mod tests {
     fn detects_ddl() {
         assert!(is_ddl("  create table x()"));
         assert!(!is_ddl("select 1"));
+    }
+
+    #[tokio::test]
+    async fn messages_card_fits_inside_panel_and_close_button_clears_messages() {
+        let ctx = egui::Context::default();
+        let mut cfg = ConnectionConfig::new(crate::model::DriverKind::Sqlite);
+        cfg.path = ":memory:".into();
+        let session = std::sync::Arc::new(crate::runtime::Session::open(cfg).await.unwrap());
+        let settings = crate::model::Settings::default();
+        let store = crate::store::Store::for_test(std::env::temp_dir().join(format!("strata-qtab-{}", uuid::Uuid::new_v4())));
+        let mut tab = QueryTab::new(1, "ControlReport_insert.sql".into(), String::new());
+        tab.messages = vec![
+            (false, "Token error: 'The INSERT statement conflicted with the FOREIGN KEY constraint \"FK_ControlReport_ControlReportAccount\". The conflict occurred in database \"ReconciliationConfig\", table \"dbo.ControlReportAccount\".' on server 93d1cea52490 executing on line 3 (code: 547, state: 0, class: 16)".into()),
+            (true, "Transaction rolled back".into()),
+        ];
+
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.rect),
+                egui::Shape::Vec(shapes) => for s in shapes { collect_rects(s, out); },
+                _ => {}
+            }
+        }
+
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 400.0))),
+            ..Default::default()
+        }, |ui| {
+            let mut cx = TabCtx { ctx: &ctx, session: &session, settings: &settings, store: &store, actions: &mut actions };
+            tab.results_ui(ui, &mut cx);
+        });
+        out.textures_delta.clear();
+        let mut rects = Vec::new();
+        for entry in &out.shapes {
+            collect_rects(&entry.shape, &mut rects);
+        }
+        assert!(!rects.is_empty());
+        for r in &rects {
+            assert!(r.left() >= 0.0 && r.right() <= 900.0, "shape overflowed panel: {r:?}");
+        }
+        let close_rect = *rects
+            .iter()
+            .find(|r| (r.width() - 32.0).abs() < 0.5 && (r.height() - 32.0).abs() < 0.5)
+            .expect("close button rect should be rendered");
+        let pos = close_rect.center();
+        for events in [
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 400.0))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                let mut cx = TabCtx { ctx: &ctx, session: &session, settings: &settings, store: &store, actions: &mut actions };
+                tab.results_ui(ui, &mut cx);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(tab.messages.is_empty(), "clicking Close messages must clear messages");
     }
 }
